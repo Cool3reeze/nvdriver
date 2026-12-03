@@ -143,3 +143,56 @@ fn status_shape_matches_reference_card_when_fixture_present() {
     let vb = Vbios::new(&rom, bit, 0xe400, 0x1fc00 - 0xe400).unwrap();
     assert_eq!(pwr_device_status_shape(&vb), Some((0x83, 7)));
 }
+
+/// A BIT header at 0 with one 'P' v2 token whose data (at 0x40) is `p_size` bytes long.
+fn rom_with_p(p_size: u16) -> Vec<u8> {
+    let mut rom = vec![0u8; 0x400];
+    rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+    let [lo, hi] = p_size.to_le_bytes();
+    rom[12..18].copy_from_slice(&[0x50, 2, lo, hi, 0x40, 0]);
+    rom
+}
+
+#[test]
+fn table_slots_past_the_declared_p_data_are_absent() {
+    let mut rom = rom_with_p(4);
+    // Slot 0x3c holds a plausible in-ROM pointer, but the token declares 4 data bytes.
+    rom[0x40 + 0x3c..0x40 + 0x40].copy_from_slice(&0x100u32.to_le_bytes());
+    let vb = Vbios::new(&rom, 0, 0x400, 0).expect("token found");
+    assert_eq!(vb.table(0x3c), None);
+    assert_eq!(vb.table(0x00), Some(0));
+    let mut rom = rom_with_p(0x40);
+    rom[0x40 + 0x3c..0x40 + 0x40].copy_from_slice(&0x100u32.to_le_bytes());
+    let vb = Vbios::new(&rom, 0, 0x400, 0).expect("token found");
+    assert_eq!(vb.table(0x3c), Some(0x100));
+}
+
+#[test]
+fn sparse_type_tables_are_refused() {
+    let t = |types: &'static [u8]| move |k: usize| types.get(k).copied();
+    assert_eq!(contiguous_count(3, t(&[1, 1, 0])), Some(2));
+    assert_eq!(contiguous_count(3, t(&[2, 2, 2])), Some(3));
+    assert_eq!(contiguous_count(3, t(&[0, 0, 0])), Some(0));
+    assert_eq!(contiguous_count(3, t(&[1, 0, 1])), None);
+    assert_eq!(contiguous_count(3, t(&[2, 0, 2])), None);
+    assert_eq!(contiguous_count(3, t(&[1, 1])), None, "short table");
+}
+
+#[test]
+fn pstate_sub_entries_that_spill_into_the_next_record_are_refused() {
+    // P slot 0x00 -> pstate table at 0x100: header 6 bytes, base 3, 1 entry, sub 6 bytes.
+    let pstate = |sn: u8| {
+        let mut rom = rom_with_p(0x80);
+        rom[0x40..0x44].copy_from_slice(&0x100u32.to_le_bytes());
+        rom[0x100..0x106].copy_from_slice(&[0x10, 6, 3, 1, 6, sn]);
+        rom
+    };
+    let pstate_index = GROUPS.iter().position(|g| g.class == 0x1c).unwrap();
+    for (sn, fits) in [(86u8, true), (87, false)] {
+        let mut rom = pstate(sn);
+        rom.resize(0x2000, 0);
+        let vb = Vbios::new(&rom, 0, 0x2000, 0).expect("token found");
+        let built = emit(&vb, pstate_index, &mut |_, _| {});
+        assert_eq!(built.is_some(), fits, "sn = {sn}");
+    }
+}

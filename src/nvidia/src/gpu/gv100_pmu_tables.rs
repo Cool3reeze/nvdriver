@@ -79,6 +79,8 @@ pub const GROUPS: [Group; 9] = [
 pub struct Vbios<'a> {
     rom: &'a [u8],
     p: usize,
+    /// The 'P' token's declared data size: slots at or past it are absent.
+    p_len: usize,
     /// Pointers above `base` (the legacy image length) live in the extended image: add
     /// `expansion` (`gr_level::vbios_expansion`; strict `>` as in `gr_level::vbios_overrides`).
     base: u32,
@@ -99,10 +101,13 @@ impl<'a> Vbios<'a> {
         while i < tokens {
             let t = bit + header_size + token_size * i;
             if *rom.get(t)? == 0x50 && *rom.get(t + 1)? == 2 {
+                // BIT token: id, version, data size (u16), data pointer (u16).
+                let size = usize::from(u16::from_le_bytes([*rom.get(t + 2)?, *rom.get(t + 3)?]));
                 let data = usize::from(u16::from_le_bytes([*rom.get(t + 4)?, *rom.get(t + 5)?]));
                 return Some(Self {
                     rom,
                     p: data,
+                    p_len: size,
                     base,
                     expansion,
                 });
@@ -135,8 +140,12 @@ impl<'a> Vbios<'a> {
         let p = p as usize;
         (p < self.rom.len()).then_some(p)
     }
-    /// BIT 'P' table pointer at `slot` (byte offset into the 'P' data).
+    /// BIT 'P' table pointer at `slot` (byte offset into the 'P' data). A slot outside
+    /// the token's declared data size is absent, not read from whatever follows it.
     fn table(&self, slot: usize) -> Option<usize> {
+        if slot.checked_add(4)? > self.p_len {
+            return None;
+        }
         self.remap(self.u32(self.p + slot)?)
     }
     fn dcb_i2c_devices(&self) -> Option<usize> {
@@ -260,22 +269,35 @@ fn vfe(vb: &Vbios<'_>) -> Option<Vfe> {
     if v.var_sz < 22 || v.equ_sz < 24 || v.var_n > 16 {
         return None;
     }
-    // [O] stock's count is every non-zero entry (contiguous from 0 on this VBIOS);
-    // the dependency masks are 64-bit.
-    let mut n = 0;
+    // [O] stock's count is every non-zero entry, and the serializers index entries
+    // 0..count, which is only right for a table with no type-0 gaps (as on the reference
+    // VBIOS). How stock lays out a sparse table is unknown, so refuse one. The dependency
+    // masks are 64-bit.
+    v.ne = contiguous_count(v.equ_n, |k| vb.b(v.equ(k)))?;
+    if v.ne > 64 || contiguous_count(v.var_n, |k| vb.b(v.var(k))).is_none() {
+        return None;
+    }
+    Some(v)
+}
+/// Number of leading non-zero type bytes among `n` entries; None if a non-zero entry
+/// follows a zero one (a sparse table) or a read is out of bounds.
+fn contiguous_count(n: usize, ty: impl Fn(usize) -> Option<u8>) -> Option<usize> {
+    let mut count = 0;
+    let mut gap = false;
     let mut k = 0;
-    while k < v.equ_n {
-        if vb.b(v.equ(k))? != 0 {
-            n += 1;
+    while k < n {
+        if ty(k)? == 0 {
+            gap = true;
+        } else if gap {
+            return None;
+        } else {
+            count += 1;
         }
         k += 1;
     }
-    if n > 64 {
-        return None;
-    }
-    v.ne = n;
-    Some(v)
+    Some(count)
 }
+
 impl Vfe {
     fn var(&self, i: usize) -> usize {
         self.at + self.hdr + i * self.var_sz
@@ -593,7 +615,9 @@ fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
         usize::from(vb.b(t + 4)?),
         usize::from(vb.b(t + 5)?),
     );
-    if bs < 3 || ss < 6 || n > 32 {
+    // Each sub-entry takes 12 bytes from +0x14 of its record: refuse a count that would
+    // spill into the next record (the group-wide bounds check would not catch it).
+    if bs < 3 || ss < 6 || n > 32 || 0x14 + sn * 12 > STRIDE {
         return None;
     }
     o.u32(0, 0x01 | 0x04 << 8 | 0x1c << 16)?; // E32; byte 1 = 4 here [O]

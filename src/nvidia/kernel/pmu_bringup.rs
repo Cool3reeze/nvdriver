@@ -485,6 +485,18 @@ struct Persist {
     /// RPCs so kernel stack frames stay strictly <= 1,024 bytes.
     pmgr_rpc_buf: [u8; pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS],
     volt_rpc_buf: [u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE],
+    /// #136 (`v100_pmu_power`): this GPU's request buffer for the built PMU commands.
+    #[cfg(not(nv_rs_edu_guest))]
+    power_req_buf: [u8; POWER_REQ_BYTES],
+    /// #136: PWR_DEVICE (mask, sub-group count) for the power copy-out, set only once
+    /// this session's boot sequence completed; cleared again by `cleanup` and after the
+    /// first failed power read.
+    #[cfg(not(nv_rs_edu_guest))]
+    status_shape: Option<(u32, u16)>,
+    /// #136: this GPU's VBIOS, captured in `init_locked` before the PMU starts, taken by
+    /// `runtime_pmu_power_bringup`, and dropped by `cleanup` if that never ran.
+    #[cfg(not(nv_rs_edu_guest))]
+    pmu_vbios: Option<PmuVbios>,
 }
 
 impl Persist {
@@ -519,6 +531,11 @@ impl Persist {
             (&raw mut (*place).fecs_start).write(None);
             (&raw mut (*place).gpccs_start).write(None);
             (&raw mut (*place).budget).write(None);
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                (&raw mut (*place).status_shape).write(None);
+                (&raw mut (*place).pmu_vbios).write(None);
+            }
             Self::initialise_rpc_scratch(place);
         }
     }
@@ -528,6 +545,13 @@ impl Persist {
             let pmgr_ptr = (&raw mut (*place).pmgr_rpc_buf) as *mut u8;
             for i in 0..pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS {
                 core::ptr::write_volatile(pmgr_ptr.add(i), 0);
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                let power_ptr = (&raw mut (*place).power_req_buf) as *mut u8;
+                for i in 0..POWER_REQ_BYTES {
+                    core::ptr::write_volatile(power_ptr.add(i), 0);
+                }
             }
             let volt_ptr = (&raw mut (*place).volt_rpc_buf) as *mut u8;
             for i in 0..pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE {
@@ -2001,7 +2025,7 @@ fn init_locked(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) -> boo
                 unsafe { nv_rs_pmu_power_log(gpu_id, 1, *e, 0, 0) };
             }
         }
-        unsafe { *(&raw mut PMU_VBIOS) = captured.ok() };
+        *field!(io, pmu_vbios) = captured.ok();
     }
     // KernelFifo+170 (core `gr_fecs_start::subcontext_count`): the original
     // reads it once, before the FIFO load, and keeps the value.
@@ -3490,6 +3514,14 @@ fn pmu_unload_step(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) ->
 /// them once bus mastering is confirmed off, or reports the leak.
 #[inline(never)]
 fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stopped: bool) -> bool {
+    // #136: the VBIOS image if startup ended before the power bring-up took it, and the
+    // session's power copy-out shape.
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let persist = parts.persist.as_ptr();
+        drop((*persist).pmu_vbios.take());
+        (*persist).status_shape = None;
+    }
     let mut io = PmuIo { registers, parts };
     *field!(io, reset_pending) = false;
     let deferred = core::mem::take(field!(io, deferred));
@@ -3672,20 +3704,18 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // Log stages (`nv_rs_pmu_power_log`): 1 VBIOS capture error; 2 (0xffff = VBIOS not
 // understood | mask, top-group count); 3 (command, error) group write failed;
 // 4 (command, status, CPUCTL) per command; 5 (copy-out, mW, mA); 6 (PC, SP, r14) PMU
-// halted; 7 (commands done, mW) summary.
+// halted; 7 (commands completed, mW) summary; 8 (status, CPUCTL) a live power read
+// failed and polling stopped for this session.
 // ---------------------------------------------------------------------------------------
 
-/// Request buffer for the built commands (largest: `gv100_pmu_tables::REQUEST_MAX`).
+/// Size of `Persist::power_req_buf`: the largest built request
+/// (`gv100_pmu_tables::REQUEST_MAX`, 0x434), rounded up.
 #[cfg(not(nv_rs_edu_guest))]
-static mut PMU_POWER_REQ: [u8; 0x440] = [0; 0x440];
-
-/// PWR_DEVICE (mask, sub-group count) for the copy-out, set once the boot sequence
-/// completed; `pmu_power_read` reads nothing until then.
+const POWER_REQ_BYTES: usize = 0x440;
 #[cfg(not(nv_rs_edu_guest))]
-static mut PMU_STATUS_SHAPE: Option<(u32, u16)> = None;
+const _: () = assert!(gv100_pmu_tables::REQUEST_MAX <= POWER_REQ_BYTES);
 
-/// This GPU's VBIOS image, captured in `init_locked` before the PMU starts and taken
-/// (and freed) by `runtime_pmu_power_bringup`.
+/// This GPU's VBIOS image (`Persist::pmu_vbios`).
 #[cfg(not(nv_rs_edu_guest))]
 struct PmuVbios {
     image: Storage,
@@ -3702,12 +3732,9 @@ impl PmuVbios {
     }
 }
 
-#[cfg(not(nv_rs_edu_guest))]
-static mut PMU_VBIOS: Option<PmuVbios> = None;
-
 /// Captures the PROM the way `gr_bringup::vbios_overrides` does. Err codes: 1 boot
-/// register, 2 not a supported PROM, 3 allocation, 4 PROM read, 5 image list, 6 BIT
-/// header. 2 also = not a GV100.
+/// register, 2 not a GV100 (expected, not logged), 3 allocation, 4 PROM read, 5 image
+/// list, 6 BIT header, 7 no PROM source for this chip.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_vbios_capture(io: &mut PmuIo<'_, '_>) -> Result<PmuVbios, u32> {
@@ -3722,7 +3749,7 @@ fn pmu_vbios_capture(io: &mut PmuIo<'_, '_>) -> Result<PmuVbios, u32> {
     let implementation = (boot0 >> 20) & 0xf;
     let source =
         rom::PromSelection::select(architecture, implementation, RuntimeVariant::PfMonolithic)
-            .map_err(|_| 2u32)?;
+            .map_err(|_| 7u32)?;
     let image = Storage::zeroed(rom::GV100_MAX_BYTES).ok_or(3u32)?;
     // Exclusively owned, GV100_MAX_BYTES long and zeroed until `image` drops.
     let buf = unsafe {
@@ -3811,7 +3838,7 @@ fn pmu_send_built(io: &mut PmuIo<'_, '_>, cmd: usize) -> (u32, u32) {
     let Some(len) = gv100_pmu_tables::request_len(cmd) else {
         return (0x8000_ffff, 0);
     };
-    let buf = unsafe { &mut *(&raw mut PMU_POWER_REQ) };
+    let buf = field!(io, power_req_buf);
     if len > buf.len() {
         return (0x8000_fffe, 0);
     }
@@ -3844,21 +3871,38 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
     ))
 }
 
-/// One live board-power read (mW) for the monitor tick. None until the boot sequence
-/// completed, or if the command fails or the PMU stopped.
+/// One live board-power read (mW) for the monitor tick. None until this session's boot
+/// sequence completed.
+///
+/// A failed read (including a reply timeout, after which the transport refuses every
+/// later command, as the original does: a timed-out request may still act in the
+/// firmware) turns polling off for the rest of the session and is logged once (stage 8:
+/// status, CPUCTL), so the tick never keeps issuing commands to a PMU that stopped
+/// answering. The governor then falls back to its no-sensor behaviour.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
-    let (mask, count) = unsafe { *(&raw const PMU_STATUS_SHAPE) }?;
-    pmu_write_copy_out(io, mask, count).ok()?;
-    let saved = *field!(io, budget);
-    *field!(io, budget) = None;
-    let (st, cpuctl) = pmu_send_built(io, gv100_pmu_tables::COPY_OUT_CMD);
-    *field!(io, budget) = saved;
-    if st != 0 || cpuctl & 0x10 != 0 {
-        return None;
+    let (mask, count) = (*field!(io, status_shape))?;
+    let (st, cpuctl) = if pmu_write_copy_out(io, mask, count).is_ok() {
+        let saved = *field!(io, budget);
+        *field!(io, budget) = None;
+        let sent = pmu_send_built(io, gv100_pmu_tables::COPY_OUT_CMD);
+        *field!(io, budget) = saved;
+        sent
+    } else {
+        (0x8000_00c0, 0)
+    };
+    let record = if st == 0 && cpuctl & 0x10 == 0 {
+        pmu_status_record(io)
+    } else {
+        None
+    };
+    if record.is_none() {
+        *field!(io, status_shape) = None;
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+        unsafe { nv_rs_pmu_power_log(gpu_id, 8, st, cpuctl, 0) };
     }
-    pmu_status_record(io).map(|(mw, _)| mw)
+    record.map(|(mw, _)| mw)
 }
 
 /// Stock's boot sequence, built: the nine groups, each followed by its SET request, then
@@ -3898,9 +3942,25 @@ fn pmu_built_sequence(
             gv100_pmu_tables::COPY_OUT_CMD
         };
         let (st, cpuctl) = pmu_send_built(io, cmd);
+        // Stage 4: (command number attempted, status, CPUCTL).
+        log(4, k + 1, st, cpuctl);
+        if st != 0 || cpuctl & 0x10 != 0 {
+            // PMU ICD: PC, SP, r14. A halt here is usually the ucode rejecting a group
+            // (it executes `exit` on bad input); the PC locates the check.
+            if cpuctl & 0x10 != 0 {
+                let mut icd = |i: u32| {
+                    let _ = io.registers.write32(0x0010_a200, (i << 8) | 8);
+                    io.registers.read32(0x0010_a20c).unwrap_or(0xffff_ffff)
+                };
+                let (pc, sp, r14) = (icd(0x15), icd(0x14), icd(0xe));
+                log(6, pc, sp, r14);
+            }
+            // Only the commands that completed are counted.
+            return (k, 0);
+        }
         k += 1;
-        log(4, k, st, cpuctl);
         if k > sets {
+            // Stock reads the record about 1 s after each copy-out.
             let mut t = 0;
             while t < 1000 {
                 unsafe { nv_rs_os_busy_us(1_000) };
@@ -3910,21 +3970,8 @@ fn pmu_built_sequence(
             mw = p;
             log(5, k, p, a);
         }
-        if st != 0 || cpuctl & 0x10 != 0 {
-            // PMU ICD: PC, SP, r14. A halt here is usually the ucode rejecting a group
-            // (it executes `exit` on bad input); the PC locates the check.
-            let mut icd = |i: u32| {
-                let _ = io.registers.write32(0x0010_a200, (i << 8) | 8);
-                io.registers.read32(0x0010_a20c).unwrap_or(0xffff_ffff)
-            };
-            if cpuctl & 0x10 != 0 {
-                let (pc, sp, r14) = (icd(0x15), icd(0x14), icd(0xe));
-                log(6, pc, sp, r14);
-            }
-            return (k, 0);
-        }
     }
-    unsafe { *(&raw mut PMU_STATUS_SHAPE) = Some((mask, count)) };
+    *field!(io, status_shape) = Some((mask, count));
     (k, mw)
 }
 
@@ -3934,7 +3981,7 @@ fn pmu_built_sequence(
 fn runtime_pmu_power_bringup(io: &mut PmuIo<'_, '_>) {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     // Taken here, so the image is freed when this returns.
-    let Some(captured) = (unsafe { (*(&raw mut PMU_VBIOS)).take() }) else {
+    let Some(captured) = field!(io, pmu_vbios).take() else {
         return;
     };
     let Some(vb) = gv100_pmu_tables::Vbios::new(
